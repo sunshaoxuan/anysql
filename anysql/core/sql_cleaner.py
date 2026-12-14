@@ -29,6 +29,7 @@ def clean_generated_sql(sql: str, allow_aliases: bool = False) -> str:
     text = text.replace("&#39;", "'").replace("&quot;", '"')
     text = re.sub(r"^\s*(SQL|sql)\s*:\s*", "", text).strip()
     text = _normalize_column_aliases(text, allow_aliases=allow_aliases)
+    text = _normalize_table_aliases(text, allow_aliases=allow_aliases)
     text = text.rstrip().rstrip(";")
     return f"{text};" if text else ""
 
@@ -36,7 +37,12 @@ def clean_generated_sql(sql: str, allow_aliases: bool = False) -> str:
 def preserve_requirement_literal(sql: str, requirement: str, allow_aliases: bool = False) -> str:
     """Replace broken placeholder literals with the quoted value from the request."""
     text = clean_generated_sql(sql, allow_aliases=allow_aliases)
-    values = re.findall(r"[\"“”'‘’]([^\"“”'‘’]{1,40})[\"“”'‘’]", str(requirement or ""))
+    req = str(requirement or "")
+    values = re.findall(r"[\"“”'‘’]([^\"“”'‘’]{1,40})[\"“”'‘’]", req)
+    values.extend(
+        match.group(1)
+        for match in re.finditer(r"(?:姓|氏名|姓名|名字)\s*([\u3040-\u30ff\u3400-\u9fff]{1,8})(?=的|の|で|、|,|，|\s|$)", req)
+    )
     value = next((item.strip() for item in values if item.strip()), "")
     if not value:
         return _remove_unrequested_parameter_filters(text, requirement)
@@ -132,6 +138,8 @@ def _remove_unrequested_parameter_filters(sql: str, requirement: str) -> str:
     req = requirement or ""
     if not any(word in req for word in ("所有", "全部", "全件", "すべて", "all")):
         return sql
+    if any(word in req for word in ("姓", "姓名", "名字", "氏名", "名前", "name")):
+        return sql
     text = re.sub(
         r"\n?WHERE\s+[\s\S]*?(?=(?:\nGROUP\s+BY|\nORDER\s+BY|\nUNION\b|;|$))",
         "",
@@ -188,3 +196,32 @@ def _normalize_column_aliases(sql: str, allow_aliases: bool = False) -> str:
         text,
         flags=re.IGNORECASE,
     )
+
+
+def _normalize_table_aliases(sql: str, allow_aliases: bool = False) -> str:
+    if allow_aliases:
+        return sql
+    alias_keywords = {
+        "ON", "WHERE", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
+        "GROUP", "ORDER", "HAVING", "UNION", "AND", "OR",
+    }
+    aliases: dict[str, str] = {}
+
+    def replace_alias(match: re.Match[str]) -> str:
+        keyword = match.group(1)
+        table = match.group(2)
+        alias = match.group(3)
+        if alias.upper() in alias_keywords:
+            return match.group(0)
+        aliases[alias] = table
+        return f"{keyword} {table}"
+
+    text = re.sub(
+        r"\b(FROM|JOIN)\s+([A-Za-z_][A-Za-z0-9_$#.]*)\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_$#]*)\b",
+        replace_alias,
+        sql,
+        flags=re.IGNORECASE,
+    )
+    for alias, table in sorted(aliases.items(), key=lambda item: len(item[0]), reverse=True):
+        text = re.sub(rf"\b{re.escape(alias)}\.", f"{table}.", text)
+    return text

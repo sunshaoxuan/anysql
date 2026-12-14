@@ -230,8 +230,10 @@ async def _knowledge_gap_analysis(gap_id: str) -> dict:
                 status="running",
             )
             session.commit()
+            prior_summary = gap.candidate_summary or {}
             field_candidates = _explore_gap_fields(session, gap.product_id, terms)
-            review_pack = _build_review_pack(gap.requirement, terms, field_candidates)
+            join_candidates = _explore_name_join_candidates(session, gap.product_id) if _gap_needs_name_join(gap.requirement, prior_summary) else []
+            review_pack = _build_review_pack(gap.requirement, terms, field_candidates, join_candidates)
             repo.update_progress(
                 gap_id,
                 "evidence_scoring",
@@ -240,6 +242,7 @@ async def _knowledge_gap_analysis(gap_id: str) -> dict:
                 {
                     "candidate_tables": [item["table"] for item in field_candidates[:10]],
                     "candidate_count": len(field_candidates),
+                    "join_candidate_tables": [item["table"] for item in join_candidates[:8]],
                     "review_pack": review_pack,
                 },
                 status="running",
@@ -306,6 +309,7 @@ async def _knowledge_gap_analysis(gap_id: str) -> dict:
             summary = {
                 "terms": [term for term, _, _ in terms],
                 "candidate_tables": [item["table"] for item in field_candidates[:10]],
+                "join_candidate_tables": [item["table"] for item in join_candidates[:8]],
                 "candidate_count": len(field_candidates) + len(terms),
                 "needs_review": True,
                 "review_pack": review_pack,
@@ -441,7 +445,12 @@ def _propose_intent_name(requirement: str, terms: list[tuple[str, list[str], str
     return "auto_proposed_intent"
 
 
-def _build_review_pack(requirement: str, terms: list[tuple[str, list[str], str]], candidates: list[dict]) -> dict:
+def _build_review_pack(
+    requirement: str,
+    terms: list[tuple[str, list[str], str]],
+    candidates: list[dict],
+    join_candidates: list[dict] | None = None,
+) -> dict:
     proposed_intent = _propose_intent_name(requirement, terms) if terms else "auto_proposed_intent"
     scored = []
     blocked = []
@@ -472,6 +481,9 @@ def _build_review_pack(requirement: str, terms: list[tuple[str, list[str], str]]
         missing.append("primary_table")
     if len(recommended_fields) < 2:
         missing.append("dependent_child_business_fields")
+    join_candidates = join_candidates or []
+    if _requires_name_filter(requirement) and not (_has_name_field(recommended_fields) or join_candidates):
+        missing.append("employee_name_or_join_evidence")
     if proposed_intent == "auto_proposed_intent":
         missing.append("intent")
     return {
@@ -481,6 +493,7 @@ def _build_review_pack(requirement: str, terms: list[tuple[str, list[str], str]]
         "alternative_tables": [_pack_table(row) for row in alternatives],
         "blocked_tables": [_pack_table(row, blocked=True) for row in blocked[:12]],
         "recommended_fields": recommended_fields[:24],
+        "join_candidates": join_candidates[:8],
         "predicate_hints": _predicate_hints(proposed_intent, primary),
         "aggregation_hints": _aggregation_hints(proposed_intent, primary),
         "missing_evidence": missing,
@@ -556,8 +569,108 @@ def _aggregation_hints(intent: str, primary: dict | None) -> list[str]:
 
 def _review_recommendation(primary: dict | None, missing: list[str]) -> str:
     if missing:
+        if "employee_name_or_join_evidence" in missing:
+            return "Needs review: dependent evidence was found, but employee name filtering requires a name field or a confirmed join to employee master data."
         return "Needs manual review: choose a primary table/fields before this knowledge can guide SQL generation."
     return f"Approve if {primary.get('table')} is the official family/dependent evidence source for this product."
+
+
+def _gap_needs_name_join(requirement: str, summary: dict) -> bool:
+    review_pack = (summary or {}).get("review_pack") or {}
+    missing = set(review_pack.get("missing_evidence") or [])
+    decision = (summary or {}).get("review_decision") or {}
+    return (
+        _requires_name_filter(requirement)
+        or "employee_name_or_join_evidence" in missing
+        or "join" in str(decision.get("note") or decision.get("reason") or "").lower()
+    )
+
+
+def _explore_name_join_candidates(session, product_id: str) -> list[dict]:
+    rows = list(session.execute(
+        select(MetadataTable, MetadataColumn, MetadataTableProfile)
+        .join(MetadataColumn, MetadataColumn.metadata_table_id == MetadataTable.id)
+        .outerjoin(MetadataTableProfile, (MetadataTableProfile.product_id == MetadataTable.product_id) & (MetadataTableProfile.table_name == MetadataTable.table_name))
+        .where(MetadataTable.product_id == product_id)
+        .where(or_(
+            MetadataColumn.column_name.ilike("%CNAME%"),
+            MetadataColumn.column_name.ilike("%NAME%"),
+            MetadataColumn.column_name.ilike("%SHAIN%"),
+            MetadataColumn.comment.ilike("%氏名%"),
+            MetadataColumn.comment.ilike("%職員番号%"),
+            MetadataColumn.comment.ilike("%社員番号%"),
+            MetadataTable.comment.ilike("%基本情報%"),
+            MetadataTable.comment.ilike("%職員%"),
+            MetadataTable.comment.ilike("%社員%"),
+        ))
+        .limit(5000)
+    ).all())
+    by_table: dict[str, dict] = {}
+    for table, column, profile in rows:
+        role = getattr(profile, "role", "unknown") if profile else "unknown"
+        if role in {"log", "work", "if_staging", "backup"}:
+            continue
+        table_name = str(table.table_name or "").upper()
+        column_name = str(column.column_name or "").upper()
+        comment = str(column.comment or "")
+        table_comment = str(table.comment or "")
+        item = by_table.setdefault(table.table_name, {
+            "table": table.table_name,
+            "comment": table_comment,
+            "domain": getattr(profile, "domain", "unknown") if profile else "unknown",
+            "role": role,
+            "employee_no_fields": [],
+            "name_fields": [],
+            "confidence": 0.0,
+            "reason": "employee name/join evidence",
+        })
+        if "SHAIN" in column_name or "職員番号" in comment or "社員番号" in comment:
+            item["employee_no_fields"].append(column.column_name)
+        if (
+            any(marker in column_name for marker in ("CNAME", "NAMEKNJ", "NAMEKNA", "SHIMEI"))
+            or any(marker in comment for marker in ("氏名", "名前", "姓名", "漢字氏名"))
+        ) and not any(marker in comment for marker in ("家族", "扶養", "親族")):
+            item["name_fields"].append(column.column_name)
+    candidates = []
+    for item in by_table.values():
+        employee_fields = list(dict.fromkeys(item["employee_no_fields"]))
+        name_fields = list(dict.fromkeys(item["name_fields"]))
+        if not (employee_fields and name_fields):
+            continue
+        table_text = f"{item['table']} {item.get('comment') or ''}".upper()
+        score = 0.52
+        if item.get("domain") == "employee":
+            score += 0.12
+        if item.get("role") in {"master", "business_fact"}:
+            score += 0.12
+        if any(marker in table_text for marker in ("基本情報", "個人", "職員", "社員", "DJND0110", "MAST_EMPLOYEES")):
+            score += 0.18
+        if any(marker in table_text for marker in ("給与", "手当", "年調", "申告", "WK", "KARI", "LOG")):
+            score -= 0.25
+        item["employee_no_fields"] = employee_fields[:4]
+        item["name_fields"] = name_fields[:4]
+        item["confidence"] = round(max(0.1, min(0.96, score)), 4)
+        candidates.append(item)
+    return sorted(candidates, key=lambda row: (-float(row["confidence"]), row["table"]))[:12]
+
+
+def _requires_name_filter(requirement: str) -> bool:
+    return any(word in requirement for word in ("姓", "姓名", "氏名", "名字", "名前", "name"))
+
+
+def _has_name_field(fields: list[dict]) -> bool:
+    for field in fields:
+        column = str(field.get("column") or "").upper()
+        comment = str(field.get("comment") or "").upper()
+        if any(marker in comment for marker in ("家族", "扶養", "親族", "子供", "児童")):
+            continue
+        if any(marker in column for marker in ("KZNAME", "FUYO", "ZOKU", "CHILD", "JIDO")):
+            continue
+        if any(marker in column for marker in ("CNAME", "NAMEKNJ", "NAMEKNA", "SHIMEI")):
+            return True
+        if any(marker in comment for marker in ("氏名", "名前", "姓名", "漢字氏名")):
+            return True
+    return False
 
 
 def _gap_field_strength(table_text: str, column_text: str, column_name: str, hits: list[str]) -> int:

@@ -54,7 +54,10 @@ async def approve_knowledge_gap(gap_id: str, payload: dict | None = None):
     reviewed_by = str((payload or {}).get("reviewed_by") or "system")
     with storage.database.session() as session:
         repo = KnowledgeGapRepository(session)
-        gap = repo.approve(gap_id, reviewed_by=reviewed_by)
+        try:
+            gap = repo.approve(gap_id, reviewed_by=reviewed_by)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         candidates = repo.candidates(gap_id, status="approved")
         rag = RagRepository(session)
         node_count = 0
@@ -76,10 +79,30 @@ async def reject_knowledge_gap(gap_id: str, payload: dict | None = None):
     if not (storage and storage.is_database_mode):
         raise HTTPException(status_code=400, detail="knowledge gaps require database mode")
     reviewed_by = str((payload or {}).get("reviewed_by") or "system")
+    reason = str((payload or {}).get("reason") or "")
     with storage.database.session() as session:
         repo = KnowledgeGapRepository(session)
-        gap = repo.reject(gap_id, reviewed_by=reviewed_by)
+        gap = repo.reject(gap_id, reviewed_by=reviewed_by, reason=reason)
         return {"status": "rejected", "gap": repo.to_dict(gap)}
+
+
+@router.post("/{gap_id}/continue")
+async def continue_knowledge_gap(gap_id: str, payload: dict | None = None):
+    state = _get_app_state()
+    storage = state.get("storage")
+    if not (storage and storage.is_database_mode):
+        raise HTTPException(status_code=400, detail="knowledge gaps require database mode")
+    reviewed_by = str((payload or {}).get("reviewed_by") or "system")
+    note = str((payload or {}).get("note") or "")
+    with storage.database.session() as session:
+        repo = KnowledgeGapRepository(session)
+        if not repo.get(gap_id):
+            raise HTTPException(status_code=404, detail=f"knowledge gap not found: {gap_id}")
+        repo.continue_review(gap_id, reviewed_by=reviewed_by, note=note)
+        session.flush()
+    if storage.queue:
+        storage.queue.enqueue("anysql.worker_tasks.knowledge_gap_analysis", gap_id)
+    return {"status": "queued", "gap_id": gap_id}
 
 
 @router.post("/{gap_id}/rerun")

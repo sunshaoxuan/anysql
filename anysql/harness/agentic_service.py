@@ -54,21 +54,73 @@ class HarnessAgentService:
                 current_sql = existing.statement.raw_sql if existing else None
             run = AgentRunRepository(session).create(product.id, req.message, req.session_id)
             run_id = run.id
+            AgentRunRepository(session).add_step(
+                run_id,
+                "request_received",
+                {
+                    "next_step": "intent_planner",
+                    "capability": "HarnessAgentService.assist_sql",
+                },
+                input={
+                    "product": req.product,
+                    "message": req.message,
+                    "session_id": req.session_id,
+                    "current_sql_id": req.current_sql_id,
+                    "has_current_sql": bool(current_sql),
+                    "top_k": req.top_k,
+                    "match_threshold": req.match_threshold,
+                    "use_aliases": req.use_aliases,
+                },
+            )
 
         try:
             intent_plan = build_intent_plan(req.message)
             query_ja = expand_query_for_metadata(req.message)
+            active_gap_id = None
+            active_gap_status = ""
+            active_gap_progress = {}
+            active_review_pack = {}
+            used_proposed_review_pack = False
+            used_approved_review_pack = False
             with self.storage.database.session() as session:
                 product = ProductRepository(session).get_by_code(req.product)
                 run_repo = AgentRunRepository(session)
-                run_repo.add_step(run_id, "intent_planner", intent_plan.model_dump(mode="json"))
+                run_repo.add_step(
+                    run_id,
+                    "intent_planner",
+                    {
+                        **intent_plan.model_dump(mode="json"),
+                        "capability": "deterministic intent resolver",
+                        "next_step": "knowledge_preparer",
+                    },
+                    input={
+                        "requirement": req.message,
+                        "query_ja": query_ja,
+                        "previous_step": "request_received",
+                    },
+                )
                 rag = RagRepository(session)
+                gap_repo = KnowledgeGapRepository(session)
+                existing_gap = gap_repo.find_by_requirement(product.id, req.message)
+                if existing_gap:
+                    active_gap_id = existing_gap.id
+                    active_gap_status = existing_gap.status or ""
+                    active_gap_progress = {
+                        "stage": existing_gap.progress_stage or existing_gap.status,
+                        "percent": float(existing_gap.progress_percent or 0.0),
+                        "message": existing_gap.progress_message or "",
+                        "detail": existing_gap.progress_detail or {},
+                    }
+                    active_review_pack = (existing_gap.candidate_summary or {}).get("review_pack") or {}
                 stats = rag.stats(product.id)
                 vector = PGVectorRepository(session, self.llm, self.config.llm.embed_model)
                 if stats["total_nodes"] > 0:
                     evidence = await rag.hybrid_search(product.id, f"{req.message}\n{query_ja}", self.llm, self.config.llm.embed_model, top_k=32)
                 else:
                     evidence = await _legacy_metadata_evidence(session, vector, product.id, req.message, query_ja)
+                if active_gap_status == "approved" and active_review_pack:
+                    used_approved_review_pack = True
+                    evidence.append(_review_pack_evidence_item(active_gap_id or "", active_review_pack, approved=True))
                 sql_candidates = await vector.search(query_ja, req.product, req.top_k)
                 evidence_bundles = build_evidence_bundles(intent_plan, evidence)
                 context = build_context(req.message, product.rules, intent_plan, evidence_bundles, sql_candidates, current_sql)
@@ -77,6 +129,33 @@ class HarnessAgentService:
                     "evidence_count": len(evidence),
                     "context_chars": len(context),
                     "workflow_backend": self.workflow_backend,
+                    "used_proposed_review_pack": used_proposed_review_pack,
+                    "used_approved_review_pack": used_approved_review_pack,
+                    "active_gap_status": active_gap_status,
+                    "active_gap_id": active_gap_id,
+                    "top_evidence": [
+                        {
+                            "source_id": item.get("source_id"),
+                            "facet": item.get("facet"),
+                            "table": item.get("table"),
+                            "column": item.get("column"),
+                            "score": item.get("score"),
+                            "reasons": item.get("reasons"),
+                        }
+                        for item in evidence[:12]
+                    ],
+                    "next_step": "sql_candidate_match_or_sql_composer",
+                }, input={
+                    "requirement": req.message,
+                    "query_ja": query_ja,
+                    "intent_plan": intent_plan.model_dump(mode="json"),
+                    "product_rules_chars": len(product.rules or ""),
+                    "existing_gap": {
+                        "gap_id": active_gap_id,
+                        "status": active_gap_status,
+                        "has_review_pack": bool(active_review_pack),
+                    },
+                    "capabilities": ["RagRepository.hybrid_search", "PGVectorRepository.search", "build_evidence_bundles", "build_context"],
                 })
                 blocked_profiles = []
                 retrieval_scores = [
@@ -116,10 +195,44 @@ class HarnessAgentService:
 
             generated = await self._compose_sql(req.product, req.message, query_ja, context, req.use_aliases)
             generated.sql = clean_generated_sql(generated.sql, allow_aliases=req.use_aliases)
+            self._add_step(
+                run_id,
+                "sql_composer",
+                {
+                    "capability": "LLM SQLComposer",
+                    "summary": generated.summary,
+                    "tables": generated.tables,
+                    "sql": generated.sql,
+                    "next_step": "draft_record_and_verifier",
+                },
+                input={
+                    "product": req.product,
+                    "requirement": req.message,
+                    "query_ja": query_ja,
+                    "context_chars": len(context),
+                    "allow_aliases": req.use_aliases,
+                },
+            )
             record = self.pipeline._draft_record(req.product, req.message, generated, allow_aliases=req.use_aliases)
             attach_harness_snapshot(record, intent_plan, evidence_bundles, retrieval_scores, run_id)
             template_repaired = self._deterministic_repair(record, intent_plan, evidence_bundles)
             validation = self.validate_record(record, intent_plan, evidence_bundles)
+            self._add_step(
+                run_id,
+                "verifier",
+                {
+                    "capability": "deterministic SQL validator",
+                    "valid": validation.valid,
+                    "warnings": validation.warnings,
+                    "errors": validation.errors,
+                    "next_step": "repair" if not validation.valid else "knowledge_gap_check",
+                },
+                input={
+                    "sql": record.statement.raw_sql,
+                    "tables": record.statement.tables,
+                    "intent_plan": intent_plan.model_dump(mode="json"),
+                },
+            )
             repair_count = 1 if template_repaired else 0
             llm_call_count = 1
             if not validation.valid:
@@ -127,9 +240,35 @@ class HarnessAgentService:
                 if repaired:
                     repair_count += 1
                     validation = self.validate_record(record, intent_plan, evidence_bundles)
+                    self._add_step(
+                        run_id,
+                        "deterministic_repair",
+                        {
+                            "capability": "deterministic repair",
+                            "valid_after_repair": validation.valid,
+                            "errors": validation.errors,
+                            "next_step": "knowledge_gap_check" if validation.valid else "llm_repair",
+                        },
+                        input={"sql_before_repair": generated.sql},
+                    )
                 if not validation.valid and llm_call_count < 2:
                     fixed = await self._repair_sql(req.product, req.message, query_ja, context, record, validation, req.use_aliases)
                     fixed.sql = clean_generated_sql(fixed.sql, allow_aliases=req.use_aliases)
+                    self._add_step(
+                        run_id,
+                        "llm_repair",
+                        {
+                            "capability": "LLM VerifierAndRepair",
+                            "summary": fixed.summary,
+                            "tables": fixed.tables,
+                            "sql": fixed.sql,
+                            "next_step": "verifier_after_repair",
+                        },
+                        input={
+                            "validation_errors": validation.errors,
+                            "sql_before_repair": record.statement.raw_sql,
+                        },
+                    )
                     record = self.pipeline._draft_record(req.product, req.message, fixed, allow_aliases=req.use_aliases)
                     attach_harness_snapshot(record, intent_plan, evidence_bundles, retrieval_scores, run_id)
                     repair_count += 1
@@ -138,9 +277,31 @@ class HarnessAgentService:
                     if not validation.valid and self._deterministic_repair(record, intent_plan, evidence_bundles):
                         repair_count += 1
                         validation = self.validate_record(record, intent_plan, evidence_bundles)
+                    self._add_step(
+                        run_id,
+                        "verifier_after_repair",
+                        {
+                            "capability": "deterministic SQL validator",
+                            "valid": validation.valid,
+                            "warnings": validation.warnings,
+                            "errors": validation.errors,
+                            "next_step": "knowledge_gap_check",
+                        },
+                        input={"sql": record.statement.raw_sql, "tables": record.statement.tables},
+                    )
             gap_id = None
             source = ""
             review_pack = {}
+            gap_status = ""
+            gap_progress = {}
+            gap_reused = False
+            if used_approved_review_pack:
+                gap_id = active_gap_id
+                source = "approved_review_pack"
+                review_pack = active_review_pack
+                gap_status = active_gap_status
+                gap_progress = active_gap_progress
+                gap_reused = True
             invalid_reason = "; ".join(validation.errors[:3]) if not validation.valid else ""
             record.metadata_snapshot = {
                 **(record.metadata_snapshot or {}),
@@ -165,11 +326,41 @@ class HarnessAgentService:
                     gap_id = gap.id
                     source = "needs_knowledge_review"
                     review_pack = (gap.candidate_summary or {}).get("review_pack") or {}
+                    gap_status = gap.status or ""
+                    gap_progress = {
+                        "stage": gap.progress_stage or gap.status,
+                        "percent": float(gap.progress_percent or 0.0),
+                        "message": gap.progress_message or "",
+                        "detail": gap.progress_detail or {},
+                    }
+                    gap_reused = not created
                     record.metadata_snapshot["knowledge_gap_id"] = gap_id
                     record.metadata_snapshot["source"] = source
                     record.metadata_snapshot["review_pack"] = review_pack
+                    record.metadata_snapshot["knowledge_gap_status"] = gap_status
+                    record.metadata_snapshot["knowledge_gap_progress"] = gap_progress
+                    record.metadata_snapshot["knowledge_gap_reused"] = gap_reused
                     if self.storage.queue and (created or gap.status == "queued"):
                         self.storage.queue.enqueue("anysql.worker_tasks.knowledge_gap_analysis", gap_id)
+                    self._add_step(
+                        run_id,
+                        "knowledge_gap",
+                        {
+                            "capability": "KnowledgeGapRepository + RQ worker",
+                            "gap_id": gap_id,
+                            "created": created,
+                            "status": gap.status,
+                            "progress": gap_progress,
+                            "review_pack": review_pack,
+                            "queued_worker": bool(self.storage.queue and (created or gap.status == "queued")),
+                            "next_step": "return_invalid_response" if invalid_reason else "return_draft_response",
+                        },
+                        input={
+                            "invalid_reason": invalid_reason,
+                            "trigger_reasons": _gap_trigger_reasons(intent_plan, evidence_bundles, validation),
+                            "validation": validation.model_dump(mode="json"),
+                        },
+                    )
             harness = self._complete_run(
                 run_id,
                 product_id=None,
@@ -185,6 +376,9 @@ class HarnessAgentService:
                 source=source,
                 knowledge_gap_id=gap_id,
                 review_pack=review_pack,
+                knowledge_gap_status=gap_status,
+                knowledge_gap_progress=gap_progress,
+                knowledge_gap_reused=gap_reused,
             )
             return HarnessAssistResult("invalid" if invalid_reason else ("revised" if current_sql else "generated"), record, matches, False, harness)
         except Exception:
@@ -203,6 +397,10 @@ class HarnessAgentService:
                     "unhandled exception",
                 )
             raise
+
+    def _add_step(self, run_id: str, step_name: str, output: dict, input: dict | None = None, status: str = "succeeded", error: str = "") -> None:
+        with self.storage.database.session() as session:
+            AgentRunRepository(session).add_step(run_id, step_name, output, input=input, status=status, error=error)
 
     async def _compose_sql(self, product_code: str, requirement: str, query_ja: str, context: str, allow_aliases: bool) -> GeneratedSQL:
         alias_rule = "SELECT 列别名不要生成。" if not allow_aliases else "SELECT 列别名如确实需要只能使用 ASCII，禁止中文/日文别名。"
@@ -387,6 +585,9 @@ class HarnessAgentService:
         source: str = "",
         knowledge_gap_id: str | None = None,
         review_pack: dict | None = None,
+        knowledge_gap_status: str = "",
+        knowledge_gap_progress: dict | None = None,
+        knowledge_gap_reused: bool = False,
     ) -> HarnessResult:
         with self.storage.database.session() as session:
             AgentRunRepository(session).complete(
@@ -414,6 +615,9 @@ class HarnessAgentService:
             source=source,
             knowledge_gap_id=knowledge_gap_id,
             review_pack=review_pack or {},
+            knowledge_gap_status=knowledge_gap_status,
+            knowledge_gap_progress=knowledge_gap_progress or {},
+            knowledge_gap_reused=knowledge_gap_reused,
         )
 
 
@@ -445,6 +649,35 @@ def build_intent_plan(requirement: str) -> IntentPlan:
             requires_join=True,
         ))
     return IntentPlan(original=requirement, units=units, conditions=unit.filters, multi_intent=len(units) > 1)
+
+
+def _review_pack_evidence_item(gap_id: str, review_pack: dict, approved: bool) -> dict:
+    primary = review_pack.get("primary_table") or {}
+    table = str(primary.get("table") or "").upper()
+    intent = review_pack.get("proposed_intent") or "unknown"
+    status = "approved" if approved else "proposed"
+    alternatives = ", ".join(
+        str(row.get("table") or "")
+        for row in (review_pack.get("alternative_tables") or [])[:4]
+        if row.get("table")
+    )
+    return {
+        "source_id": f"knowledge_gap:{gap_id}:review_pack",
+        "facet": "intent_candidate",
+        "table": table,
+        "column": "",
+        "score": 48.0 if approved else 32.0,
+        "weight": 1.0,
+        "evidence": f"{status} review pack proposes intent {intent}, primary table {table}, alternatives {alternatives}.",
+        "reasons": [f"{status}_review_pack"],
+        "meta": {
+            "gap_id": gap_id,
+            "intent": intent,
+            "review_pack": review_pack,
+            "status": status,
+            "table": table,
+        },
+    }
 
 
 def build_evidence_bundles(intent_plan: IntentPlan, evidence: list[dict]) -> list[EvidenceBundle]:
@@ -523,6 +756,9 @@ def build_evidence_bundles(intent_plan: IntentPlan, evidence: list[dict]) -> lis
         if unit.name == "employee_dependent_children":
             review_pack_items = [item for item in filtered if item.get("facet") == "intent_candidate" and ((item.get("meta") or {}).get("review_pack") or {})]
             review_pack = ((review_pack_items[0].get("meta") or {}).get("review_pack") or {}) if review_pack_items else {}
+            review_pack_reason = "approved_review_pack"
+            if review_pack_items and (review_pack_items[0].get("meta") or {}).get("status") == "proposed":
+                review_pack_reason = "proposed_review_pack"
             primary_table = str(((review_pack.get("primary_table") or {}).get("table") or "")).upper()
             alternative_tables = {
                 str(row.get("table") or "").upper()
@@ -546,8 +782,8 @@ def build_evidence_bundles(intent_plan: IntentPlan, evidence: list[dict]) -> lis
                         "table": table,
                         "column": column,
                         "score": 24.0,
-                        "reasons": ["approved_review_pack"],
-                        "evidence": f"Approved review pack recommends {table}.{column}.",
+                        "reasons": [review_pack_reason],
+                        "evidence": f"Review pack recommends {table}.{column}.",
                         "meta": {"table": table, "column": column, "domain": "employee", "role": "history_fact"},
                     })
             if primary_table or alternative_tables or blocked_tables:
@@ -757,7 +993,11 @@ def _workflow_backend() -> str:
 
 def _entities(text: str) -> list[str]:
     entities = []
-    for pattern in (r"[“\"']([^”\"']+)[”\"']", r"姓([\u3040-\u30ff\u3400-\u9fff]{1,8})", r"氏名([\u3040-\u30ff\u3400-\u9fff]{1,8})"):
+    for pattern in (
+        r"[“\"']([^”\"']+)[”\"']",
+        r"姓\s*([\u3040-\u30ff\u3400-\u9fff]{1,6})(?=的|の|で|、|,|，|\s|$)",
+        r"氏名\s*([\u3040-\u30ff\u3400-\u9fff]{1,8})(?=的|の|で|、|,|，|\s|$)",
+    ):
         entities.extend(match.group(1) for match in re.finditer(pattern, text or ""))
     return list(dict.fromkeys(entities))
 

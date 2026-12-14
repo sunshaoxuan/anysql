@@ -1,5 +1,6 @@
 from anysql.core.harness_models import EvidenceBundle
-from anysql.harness.agentic_service import HarnessAgentService, build_evidence_bundles, build_intent_plan
+from anysql.core.sql_cleaner import clean_generated_sql, preserve_requirement_literal
+from anysql.harness.agentic_service import HarnessAgentService, _entities, build_evidence_bundles, build_intent_plan
 from anysql.models.schemas import SQLAnalysis, SQLRecord, SQLStatement
 from anysql.storage.models import KnowledgeGap
 from anysql.storage.rag_repository import KnowledgeGapRepository, _rrf_fuse
@@ -11,6 +12,33 @@ def test_intent_plan_preserves_name_and_all_record_conditions():
     assert plan.units[0].name == "employee_basic_name"
     assert {"kind": "name", "operator": "LIKE", "value": "丰田"} in plan.conditions
     assert {"kind": "all_records", "operator": "none", "value": None} in plan.conditions
+
+
+def test_name_entity_stops_at_possessive_particle():
+    assert _entities("查询所有姓松下的有多子女抚养的员工") == ["松下"]
+
+
+def test_preserve_requirement_literal_keeps_name_filter_with_all_records():
+    sql = "SELECT CNAMEKNJ FROM URKAZOKU WHERE CNAMEKNJ LIKE :name_pattern || '%';"
+    cleaned = preserve_requirement_literal(sql, "查询所有姓青沼的有多子女抚养的员工")
+    assert "WHERE" in cleaned
+    assert "LIKE '青沼%'" in cleaned
+
+
+def test_clean_generated_sql_removes_table_aliases_when_disabled():
+    sql = """
+    SELECT A.CSHAINNO, A.CNAMEKNJ, B.NNINZU_TOK
+    FROM DELBK_XKKIHONJ A
+    JOIN UOUT4920 B ON A.CSHAINNO = B.CSHAINNO
+    WHERE A.CNAMEKNJ LIKE :family_name || '%'
+    """
+    cleaned = clean_generated_sql(sql, allow_aliases=False)
+    assert " A." not in cleaned
+    assert " B." not in cleaned
+    assert "FROM DELBK_XKKIHONJ A" not in cleaned
+    assert "JOIN UOUT4920 B" not in cleaned
+    assert "DELBK_XKKIHONJ.CNAMEKNJ" in cleaned
+    assert "UOUT4920.NNINZU_TOK" in cleaned
 
 
 def test_rrf_fusion_promotes_multi_evidence_candidate():
@@ -270,3 +298,27 @@ def test_review_pack_prefers_family_history_over_payroll_or_xml():
     assert pack["primary_table"]["table"] == "URKAZOKU"
     assert any(row["table"] == "UMFUYO" for row in pack["blocked_tables"])
     assert any(row["table"] == "NCEXNTAAPP001_03" for row in pack["blocked_tables"])
+    assert "employee_name_or_join_evidence" in pack["missing_evidence"]
+    assert pack["needs_manual_input"]
+
+
+def test_review_pack_with_join_candidate_can_be_reviewed_for_landing():
+    pack = _build_review_pack(
+        "查询所有姓松下的有多子女抚养的员工",
+        [("多子女", ["子供人数"], "employee"), ("扶养中", ["扶養親族"], "employee")],
+        [
+            {
+                "table": "URKAZOKU",
+                "comment": "[履歴]家族情報",
+                "domain": "employee",
+                "role": "history_fact",
+                "fields": ["CKZNAME", "NFUYO"],
+                "field_comments": {"CKZNAME": "家族氏名", "NFUYO": "扶養区分"},
+                "confidence": 0.82,
+                "reason": "strong dependent/support field markers",
+            },
+        ],
+        [{"table": "DJND0110", "employee_no_fields": ["CSHAINNO"], "name_fields": ["CNAMEKNJ"], "confidence": 0.9}],
+    )
+    assert pack["join_candidates"][0]["table"] == "DJND0110"
+    assert "employee_name_or_join_evidence" not in pack["missing_evidence"]

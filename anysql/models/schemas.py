@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
@@ -96,7 +96,7 @@ class SQLRecord(BaseModel):
     status: AnalysisStatus = AnalysisStatus.PENDING
     analyzed_at: Optional[datetime] = None
     error_message: Optional[str] = None
-    metadata_snapshot: dict[str, dict] = Field(
+    metadata_snapshot: dict[str, Any] = Field(
         default_factory=dict,
         description="分析时捕获的相关表元数据快照",
     )
@@ -207,6 +207,9 @@ class SQLAssistantResponse(BaseModel):
     source: str = ""
     knowledge_gap_id: Optional[str] = None
     review_pack: dict = Field(default_factory=dict)
+    knowledge_gap_status: str = ""
+    knowledge_gap_progress: dict = Field(default_factory=dict)
+    knowledge_gap_reused: bool = False
 
 
 class SQLLearnRequest(BaseModel):

@@ -22,7 +22,7 @@ class LLMClient:
     def __init__(
         self,
         base_url: str = "http://ccnode.briconbric.com:22545",
-        chat_model: str = "qwen3:14b",
+        chat_model: str = "hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S",
         embed_model: str = "qwen3-embedding:8b",
         timeout: int = 120,
         max_retries: int = 3,

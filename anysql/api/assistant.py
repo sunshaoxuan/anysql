@@ -54,8 +54,15 @@ async def assist_sql(req: SQLAssistantRequest):
             )
             if result.harness.invalid_reason:
                 text = f"已生成草稿，但未通过校验：{result.harness.invalid_reason}"
-            if result.harness.knowledge_gap_id:
-                text = "本轮不可用，已创建知识补强任务，等待审核后可重跑。"
+            if result.harness.knowledge_gap_id and result.mode == "invalid":
+                if result.harness.knowledge_gap_status == "proposed":
+                    text = "本轮不可用，已找到待审核知识决策包，审核后可重跑。"
+                elif result.harness.knowledge_gap_reused:
+                    text = "本轮不可用，已复用既有知识补强任务状态。"
+                else:
+                    text = "本轮不可用，已创建知识补强任务，等待审核后可重跑。"
+            elif result.harness.source == "approved_review_pack":
+                text = "已使用审核通过的知识决策包生成草稿。请确认正确后再采纳入库。"
             return SQLAssistantResponse(
                 product=req.product,
                 session_id=req.session_id,
@@ -76,6 +83,9 @@ async def assist_sql(req: SQLAssistantRequest):
                 source=result.harness.source,
                 knowledge_gap_id=result.harness.knowledge_gap_id,
                 review_pack=result.harness.review_pack,
+                knowledge_gap_status=result.harness.knowledge_gap_status,
+                knowledge_gap_progress=result.harness.knowledge_gap_progress,
+                knowledge_gap_reused=result.harness.knowledge_gap_reused,
             )
         except Exception as exc:
             # Fall through to the legacy path as a safety net while the harness layer is evolving.

@@ -496,6 +496,13 @@ class KnowledgeGapRepository:
     def get(self, gap_id: str) -> KnowledgeGap | None:
         return self.session.get(KnowledgeGap, gap_id)
 
+    def find_by_requirement(self, product_id: str, requirement: str) -> KnowledgeGap | None:
+        requirement_hash = stable_content_hash(_normalize_requirement(requirement))
+        return self.session.scalar(select(KnowledgeGap).where(
+            KnowledgeGap.product_id == product_id,
+            KnowledgeGap.requirement_hash == requirement_hash,
+        ))
+
     def list(self, product_id: str | None = None, status: str | None = None, limit: int = 100) -> list[dict]:
         query = select(KnowledgeGap).order_by(KnowledgeGap.updated_at.desc()).limit(limit)
         if product_id:
@@ -591,12 +598,14 @@ class KnowledgeGapRepository:
 
     def approve(self, gap_id: str, reviewed_by: str = "system") -> KnowledgeGap:
         gap = self._require(gap_id)
+        review_pack = (gap.candidate_summary or {}).get("review_pack") or {}
+        if review_pack.get("needs_manual_input") or review_pack.get("missing_evidence"):
+            raise ValueError("Review Pack still has missing evidence and cannot be approved.")
         gap.status = "approved"
         gap.reviewed_by = reviewed_by
         gap.progress_stage = "approved"
         gap.progress_percent = 100.0
         gap.progress_message = "Approved candidate knowledge has been promoted to RAG."
-        review_pack = (gap.candidate_summary or {}).get("review_pack") or {}
         for candidate in self.session.scalars(select(KnowledgeCandidate).where(KnowledgeCandidate.gap_id == gap_id)):
             if candidate.status == "proposed":
                 if review_pack:
@@ -608,17 +617,36 @@ class KnowledgeGapRepository:
         self.session.flush()
         return gap
 
-    def reject(self, gap_id: str, reviewed_by: str = "system") -> KnowledgeGap:
+    def reject(self, gap_id: str, reviewed_by: str = "system", reason: str = "") -> KnowledgeGap:
         gap = self._require(gap_id)
+        summary = dict(gap.candidate_summary or {})
+        summary["review_decision"] = {"action": "rejected", "reason": reason, "reviewed_by": reviewed_by}
+        gap.candidate_summary = summary
         gap.status = "rejected"
         gap.reviewed_by = reviewed_by
         gap.progress_stage = "rejected"
         gap.progress_percent = 100.0
-        gap.progress_message = "Candidate knowledge was rejected."
+        gap.progress_message = reason or "Candidate knowledge was rejected."
         for candidate in self.session.scalars(select(KnowledgeCandidate).where(KnowledgeCandidate.gap_id == gap_id)):
             if candidate.status == "proposed":
                 candidate.status = "rejected"
                 candidate.reviewed_by = reviewed_by
+        self.session.flush()
+        return gap
+
+    def continue_review(self, gap_id: str, reviewed_by: str = "system", note: str = "") -> KnowledgeGap:
+        gap = self._require(gap_id)
+        summary = dict(gap.candidate_summary or {})
+        history = list(summary.get("review_history") or [])
+        history.append({"action": "continue", "note": note, "reviewed_by": reviewed_by})
+        summary["review_history"] = history
+        summary["review_decision"] = {"action": "continue", "note": note, "reviewed_by": reviewed_by}
+        gap.candidate_summary = summary
+        gap.status = "queued"
+        gap.progress_stage = "queued"
+        gap.progress_percent = 0.0
+        gap.progress_message = "Knowledge gap continuation is queued."
+        gap.progress_detail = {"review_note": note, "previous_review_pack": summary.get("review_pack") or {}}
         self.session.flush()
         return gap
 

@@ -391,6 +391,13 @@ async function loadKnowledgeGaps() {
         stopKnowledgeGapPolling();
     }
     el.innerHTML = rows.map(gap => `
+        ${(() => {
+            const pack = gap.review_pack || {};
+            const hasMissing = Boolean(pack.needs_manual_input || (Array.isArray(pack.missing_evidence) && pack.missing_evidence.length));
+            gap._canApprove = gap.status === 'proposed' && !hasMissing;
+            gap._canContinue = gap.status === 'proposed' && hasMissing;
+            return '';
+        })()}
         <div class="profile-row gap-row">
             <div class="gap-info">
                 <strong>${escapeHtml(gap.status === 'approved' ? 'READY TO RERUN' : gap.status)} / ${Math.round((gap.confidence || 0) * 100)}%</strong>
@@ -399,7 +406,8 @@ async function loadKnowledgeGaps() {
                 ${renderGapProgress(gap)}
             </div>
             <div class="gap-actions">
-                <button type="button" class="btn btn-outline icon-btn" onclick="approveGap('${gap.id}')" title="Approve Review Pack" ${gap.status === 'proposed' ? '' : 'disabled'}><i class="fas fa-check"></i></button>
+                <button type="button" class="btn btn-outline icon-btn" onclick="approveGap('${gap.id}')" title="Approve Review Pack" ${gap._canApprove ? '' : 'disabled'}><i class="fas fa-check"></i></button>
+                <button type="button" class="btn btn-outline icon-btn" onclick="continueGap('${gap.id}')" title="Continue Improvement" ${gap._canContinue ? '' : 'disabled'}><i class="fas fa-wand-magic-sparkles"></i></button>
                 <button type="button" class="btn btn-outline icon-btn danger-btn" onclick="rejectGap('${gap.id}')" title="Reject" ${['proposed','failed'].includes(gap.status) ? '' : 'disabled'}><i class="fas fa-xmark"></i></button>
                 <button type="button" class="btn btn-outline icon-btn" onclick="rerunGap('${gap.id}')" title="Rerun Analysis"><i class="fas fa-rotate"></i></button>
             </div>
@@ -451,10 +459,22 @@ async function approveGap(id) {
 }
 
 async function rejectGap(id) {
+    const reason = window.prompt('Reject reason / 拒绝原因', 'Review Pack is not sufficient or uses wrong evidence.') || '';
     const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(id)}/reject`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reviewed_by: 'system' })
+        body: JSON.stringify({ reviewed_by: 'system', reason })
+    });
+    if (!res.ok) alert(await res.text());
+    await loadKnowledgeGaps();
+}
+
+async function continueGap(id) {
+    const note = window.prompt('Continue note / 继续补强方向', 'Find employee master table and confirmed join fields for name filtering.') || '';
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(id)}/continue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewed_by: 'system', note })
     });
     if (!res.ok) alert(await res.text());
     await loadKnowledgeGaps();

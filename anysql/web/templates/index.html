@@ -58,10 +58,12 @@
 
             <div class="match-panel">
                 <div class="match-head">
-                    <div class="side-label" data-i18n="match">マッチ判定</div>
+                    <div class="side-label">実行 LOG</div>
                     <div id="thinkingTimer" class="thinking-timer" hidden>00:00</div>
                 </div>
-                <div id="matchList" class="match-list"></div>
+                <div id="agentLog" class="agent-log">
+                    <div class="side-muted">LOG will appear here.</div>
+                </div>
             </div>
         </section>
     </div>
@@ -74,6 +76,7 @@ let currentSqlId = null;
 let currentSql = null;
 let currentResponse = null;
 let lastRequirement = "";
+let pendingClientLogStep = null;
 let thinkingTimerId = null;
 let thinkingStartedAt = null;
 const gapPollers = new Map();
@@ -197,7 +200,20 @@ function startThinkingTimer() {
     timer.hidden = false;
     timer.classList.add('active');
     timer.textContent = '00:00';
-    renderMatches([]);
+    pendingClientLogStep = {
+        step_name: 'client_request',
+        status: 'submitted',
+        input: {
+            requirement: lastRequirement,
+            product: document.getElementById('productSelect').value,
+            use_aliases: document.getElementById('useAliases').checked
+        },
+        output: {
+            next_step: 'server_request_received',
+            capability: 'browser form submit'
+        }
+    };
+    renderAgentLog([pendingClientLogStep]);
     thinkingTimerId = setInterval(() => {
         timer.textContent = formatDuration(performance.now() - thinkingStartedAt);
     }, 1000);
@@ -231,18 +247,111 @@ function copyCurrentSql(btn) {
 }
 
 function renderMatches(matches) {
-    const el = document.getElementById('matchList');
-    if (!matches || matches.length === 0) {
-        el.innerHTML = `<div class="side-muted">${escapeHtml(t('noCandidate'))}</div>`;
+    if (!matches || matches.length === 0) return;
+    renderAgentLog([
+        ...(pendingClientLogStep ? [pendingClientLogStep] : []),
+        ...matches.slice(0, 6).map(match => ({
+            step_name: 'match_candidate',
+            status: 'succeeded',
+            input: { sql_id: match.sql_id },
+            output: { vector_score: match.vector_score, llm_score: match.llm_score, reason: match.reason }
+        }))
+    ]);
+}
+
+function compactJson(value, maxLength = 1600) {
+    if (value === undefined || value === null || value === '') return '';
+    let text = '';
+    try {
+        text = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+    } catch (error) {
+        text = String(value);
+    }
+    return text.length > maxLength ? `${text.slice(0, maxLength)}\n... truncated ...` : text;
+}
+
+function renderAgentLog(steps) {
+    const el = document.getElementById('agentLog');
+    if (!el) return;
+    if (!steps || !steps.length) {
+        el.innerHTML = `<div class="side-muted">LOG will appear here.</div>`;
         return;
     }
-    el.innerHTML = matches.slice(0, 6).map(m => `
-        <div class="match-row">
-            <div>${escapeHtml(m.sql_id)}</div>
-            <strong>${Math.round((m.llm_score || 0) * 100)}%</strong>
-            <small>${escapeHtml(m.reason || '')}</small>
-        </div>
-    `).join('');
+    el.innerHTML = steps.map((step, index) => {
+        const input = compactJson(step.input || {});
+        const output = compactJson(step.output || {});
+        const error = compactJson(step.error || '');
+        const capability = step.output && step.output.capability ? step.output.capability : step.step_name;
+        const next = step.output && step.output.next_step ? step.output.next_step : '';
+        return `
+            <div class="agent-log-step">
+                <div class="agent-log-head">
+                    <strong>${index + 1}. ${escapeHtml(step.step_name || 'step')}</strong>
+                    <span>${escapeHtml(step.status || 'succeeded')}</span>
+                </div>
+                <div class="agent-log-line"><span>Capability</span><code>${escapeHtml(String(capability || ''))}</code></div>
+                ${input ? `<details open><summary>Input</summary><pre>${escapeHtml(input)}</pre></details>` : ''}
+                ${output ? `<details open><summary>Output</summary><pre>${escapeHtml(output)}</pre></details>` : ''}
+                ${next ? `<div class="agent-log-line"><span>Next</span><code>${escapeHtml(String(next))}</code></div>` : ''}
+                ${error ? `<details open><summary>Error</summary><pre>${escapeHtml(error)}</pre></details>` : ''}
+            </div>
+        `;
+    }).join('');
+}
+
+async function loadAgentRunLog(runId, fallbackResponse = null) {
+    const clientSteps = pendingClientLogStep ? [pendingClientLogStep] : [];
+    if (!runId) {
+        const fallbackSteps = fallbackResponse ? syntheticLogFromResponse(fallbackResponse) : [];
+        renderAgentLog([...clientSteps, ...fallbackSteps]);
+        return;
+    }
+    try {
+        const res = await fetch(`/api/agent-runs/${encodeURIComponent(runId)}`);
+        if (!res.ok) throw new Error(`agent run ${res.status}`);
+        const run = await res.json();
+        const steps = [
+            ...(run.steps || []),
+            {
+                step_name: 'run_complete',
+                status: run.status || 'completed',
+                input: { run_id: run.id, requirement: run.requirement },
+                output: {
+                    status: run.status,
+                    llm_call_count: run.llm_call_count,
+                    repair_count: run.repair_count,
+                    invalid_reason: run.invalid_reason,
+                    validation_result: run.validation_result,
+                    context_budget: run.context_budget
+                }
+            }
+        ];
+        renderAgentLog([...clientSteps, ...steps]);
+    } catch (error) {
+        renderAgentLog([...clientSteps, ...syntheticLogFromResponse(fallbackResponse)]);
+    }
+}
+
+function syntheticLogFromResponse(response) {
+    if (!response) return [];
+    return [
+        {
+            step_name: 'assistant_response',
+            status: response.mode || 'completed',
+            input: { requirement: lastRequirement, product: response.product },
+            output: {
+                mode: response.mode,
+                message: response.message,
+                intent_plan: response.intent_plan,
+                evidence_bundles: response.evidence_bundles,
+                validation_result: response.validation_result,
+                source: response.source,
+                knowledge_gap_id: response.knowledge_gap_id,
+                review_pack: response.review_pack,
+                next_step: response.knowledge_gap_id ? 'review_or_continue_knowledge_gap' : 'accept_or_revise_sql'
+            }
+        }
+    ];
 }
 
 function renderRecord(response) {
@@ -297,11 +406,13 @@ function renderRecord(response) {
         <h3>${escapeHtml(analysis.summary || 'SQL')}</h3>
         <p>${escapeHtml((analysis.business_context || []).join(' / '))}</p>
         ${renderEvidenceSummary(intentPlan, bundles, validation, response)}
-        ${response.knowledge_gap_id ? renderKnowledgeGapProgress(response.knowledge_gap_id) : ''}
+        ${response.knowledge_gap_id ? renderKnowledgeGapProgress(response) : ''}
+        ${renderReviewPackPanel(response)}
         ${invalidReason ? `<p class="side-muted">${escapeHtml(friendlyInvalidReason(response, invalidReason))}</p>` : ''}
         ${warnings.length && response.mode !== 'invalid' ? `<p class="side-muted">${escapeHtml(warnings.join(' / '))}</p>` : ''}
         ${canAccept ? `<button class="btn btn-primary icon-btn" onclick="acceptCurrentSql(this)" title="${escapeHtml(t('accept'))}"><i class="fas fa-thumbs-up"></i></button>` : ''}
     `);
+    loadAgentRunLog(response.agent_run_id, response);
     if (response.knowledge_gap_id) startKnowledgeGapPolling(response.knowledge_gap_id);
 }
 
@@ -312,15 +423,24 @@ function friendlyInvalidReason(response, rawReason) {
     return rawReason;
 }
 
-function renderKnowledgeGapProgress(gapId) {
+function renderKnowledgeGapProgress(response) {
+    const gapId = response.knowledge_gap_id || response;
+    const progress = response.knowledge_gap_progress || {};
+    const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+    const status = response.knowledge_gap_status || '';
+    const reused = response.knowledge_gap_reused;
+    const label = status === 'proposed' ? 'NEEDS REVIEW' : (status === 'running' ? 'IMPROVING' : (status === 'queued' ? 'QUEUED' : 'IMPROVING'));
+    const message = reused && status === 'proposed'
+        ? '既存の Review Pack を再利用しています。承認後に重跑できます。'
+        : (progress.message || '后台补强任务已创建，等待 worker 处理。');
     return `
         <div id="gap-progress-${escapeHtml(gapId)}" class="gap-progress" data-gap-id="${escapeHtml(gapId)}">
             <div class="gap-progress-head">
-                <span>IMPROVING</span>
-                <strong>0%</strong>
+                <span>${escapeHtml(label)}</span>
+                <strong>${Math.round(percent)}%</strong>
             </div>
-            <div class="gap-progress-bar"><i style="width:0%"></i></div>
-            <small>后台补强任务已创建，等待 worker 处理。</small>
+            <div class="gap-progress-bar"><i style="width:${percent}%"></i></div>
+            <small>${escapeHtml(progress.stage || status || 'queued')} / ${escapeHtml(message)}</small>
         </div>
     `;
 }
@@ -331,7 +451,7 @@ function updateKnowledgeGapProgress(gap) {
     const progress = gap.progress || {};
     const reviewPack = gap.review_pack || {};
     const percent = Math.max(0, Math.min(100, Number(progress.percent || 0)));
-    const label = gap.status === 'proposed' ? 'NEEDS REVIEW' : (gap.status === 'running' ? 'IMPROVING' : gap.status.toUpperCase());
+    const label = gap.status === 'proposed' ? 'NEEDS REVIEW' : (gap.status === 'running' ? 'IMPROVING' : (gap.status || '').toUpperCase());
     const primary = reviewPack.primary_table && reviewPack.primary_table.table ? `Primary: ${reviewPack.primary_table.table}` : '';
     const intent = reviewPack.proposed_intent ? `Intent: ${reviewPack.proposed_intent}` : '';
     const tables = Array.isArray(reviewPack.alternative_tables) && reviewPack.alternative_tables.length
@@ -350,6 +470,138 @@ function updateKnowledgeGapProgress(gap) {
     `;
 }
 
+function renderReviewPackPanel(response) {
+    if (!response || !response.knowledge_gap_id) return '';
+    const pack = response.review_pack || {};
+    const hasPack = pack.proposed_intent || (pack.primary_table && pack.primary_table.table);
+    if (!hasPack) {
+        return `
+            <div class="review-pack" id="review-pack-${escapeHtml(response.knowledge_gap_id)}">
+                <div class="review-pack-head">
+                    <strong>Review Pack</strong>
+                    <span>準備中</span>
+                </div>
+                <p>自增强正在整理候选意图、表和字段。完成后这里会显示可审核决策包。</p>
+            </div>
+        `;
+    }
+    const primary = pack.primary_table || {};
+    const alternatives = (pack.alternative_tables || []).slice(0, 4).map(row => row.table).filter(Boolean);
+    const blocked = (pack.blocked_tables || []).slice(0, 3).map(row => row.table || row.reason).filter(Boolean);
+    const fields = (pack.recommended_fields || []).slice(0, 6).map(row => {
+        const table = row.table || primary.table || '';
+        const column = row.column || '';
+        return table && column ? `${table}.${column}` : column;
+    }).filter(Boolean);
+    const joins = (pack.join_candidates || []).slice(0, 4).map(row => {
+        const emp = (row.employee_no_fields || []).slice(0, 2).join('/');
+        const names = (row.name_fields || []).slice(0, 2).join('/');
+        return `${row.table}${emp || names ? ` (${[emp, names].filter(Boolean).join(' + ')})` : ''}`;
+    }).filter(Boolean);
+    const missing = (pack.missing_evidence || []).slice(0, 3);
+    const hasMissing = missing.length > 0 || pack.needs_manual_input;
+    const statusText = response.knowledge_gap_status === 'approved' ? 'READY TO RERUN' : (hasMissing ? 'NEEDS MORE EVIDENCE' : 'WAITING REVIEW');
+    const canReview = response.knowledge_gap_status === 'proposed' && !hasMissing;
+    const canContinue = response.knowledge_gap_status === 'proposed' && hasMissing;
+    return `
+        <div class="review-pack" id="review-pack-${escapeHtml(response.knowledge_gap_id)}">
+            <div class="review-pack-head">
+                <strong>Review Pack</strong>
+                <span>${escapeHtml(statusText)}</span>
+            </div>
+            <div class="review-pack-grid">
+                <div><span>Intent</span><strong>${escapeHtml(pack.proposed_intent || 'unknown')}</strong></div>
+                <div><span>Primary</span><strong>${escapeHtml(primary.table || '-')}</strong></div>
+                ${alternatives.length ? `<div><span>Alternatives</span><strong>${escapeHtml(alternatives.join(', '))}</strong></div>` : ''}
+                ${fields.length ? `<div><span>Fields</span><strong>${escapeHtml(fields.join(', '))}</strong></div>` : ''}
+                ${joins.length ? `<div><span>Join Candidates</span><strong>${escapeHtml(joins.join(', '))}</strong></div>` : ''}
+                ${blocked.length ? `<div><span>Blocked</span><strong>${escapeHtml(blocked.join(', '))}</strong></div>` : ''}
+                ${missing.length ? `<div><span>Missing</span><strong>${escapeHtml(missing.join(' / '))}</strong></div>` : ''}
+            </div>
+            ${pack.review_recommendation ? `<p>${escapeHtml(pack.review_recommendation)}</p>` : ''}
+            <div class="review-pack-actions">
+                <button type="button" class="btn btn-primary icon-btn" onclick="approveGapFromChat('${escapeHtml(response.knowledge_gap_id)}', this)" title="Approve Review Pack" ${canReview ? '' : 'disabled'}><i class="fas fa-check"></i></button>
+                ${canContinue ? `<button type="button" class="btn btn-outline icon-btn" onclick="continueGapFromChat('${escapeHtml(response.knowledge_gap_id)}', this)" title="Continue Improvement"><i class="fas fa-wand-magic-sparkles"></i></button>` : ''}
+                <button type="button" class="btn btn-outline icon-btn danger-btn" onclick="rejectGapFromChat('${escapeHtml(response.knowledge_gap_id)}', this)" title="Reject" ${response.knowledge_gap_status === 'proposed' ? '' : 'disabled'}><i class="fas fa-xmark"></i></button>
+                <button type="button" class="btn btn-outline icon-btn" onclick="rerunGapFromChat('${escapeHtml(response.knowledge_gap_id)}', this)" title="Rerun Analysis"><i class="fas fa-rotate"></i></button>
+                <a class="btn btn-outline icon-btn" href="/products" title="Knowledge Management"><i class="fas fa-database"></i></a>
+            </div>
+        </div>
+    `;
+}
+
+async function approveGapFromChat(gapId, btn) {
+    btn.disabled = true;
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(gapId)}/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewed_by: 'system' })
+    });
+    if (!res.ok) {
+        btn.disabled = false;
+        return;
+    }
+    await refreshGapFromChat(gapId);
+}
+
+async function rejectGapFromChat(gapId, btn) {
+    btn.disabled = true;
+    const reason = window.prompt('Reject reason / 拒绝原因', 'Review Pack is not sufficient or uses wrong evidence.') || '';
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(gapId)}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewed_by: 'system', reason })
+    });
+    if (!res.ok) {
+        btn.disabled = false;
+        return;
+    }
+    await refreshGapFromChat(gapId);
+}
+
+async function continueGapFromChat(gapId, btn) {
+    btn.disabled = true;
+    const note = window.prompt('Continue note / 继续补强方向', 'Find employee master table and confirmed join fields for name filtering.') || '';
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(gapId)}/continue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reviewed_by: 'system', note })
+    });
+    if (!res.ok) {
+        btn.disabled = false;
+        return;
+    }
+    startKnowledgeGapPolling(gapId);
+    await refreshGapFromChat(gapId);
+}
+
+async function rerunGapFromChat(gapId, btn) {
+    btn.disabled = true;
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(gapId)}/rerun`, { method: 'POST' });
+    if (!res.ok) {
+        btn.disabled = false;
+        return;
+    }
+    startKnowledgeGapPolling(gapId);
+    await refreshGapFromChat(gapId);
+}
+
+async function refreshGapFromChat(gapId) {
+    const res = await fetch(`/api/knowledge-gaps/${encodeURIComponent(gapId)}`);
+    if (!res.ok) return;
+    const gap = await res.json();
+    updateKnowledgeGapProgress(gap);
+    const panel = document.getElementById(`review-pack-${gapId}`);
+    if (panel) {
+        const response = {
+            knowledge_gap_id: gap.id,
+            knowledge_gap_status: gap.status,
+            review_pack: gap.review_pack || {}
+        };
+        panel.outerHTML = renderReviewPackPanel(response);
+    }
+}
+
 function startKnowledgeGapPolling(gapId) {
     if (gapPollers.has(gapId)) clearInterval(gapPollers.get(gapId));
     const poll = async () => {
@@ -358,6 +610,14 @@ function startKnowledgeGapPolling(gapId) {
             if (!res.ok) return;
             const gap = await res.json();
             updateKnowledgeGapProgress(gap);
+            const panel = document.getElementById(`review-pack-${gapId}`);
+            if (panel) {
+                panel.outerHTML = renderReviewPackPanel({
+                    knowledge_gap_id: gap.id,
+                    knowledge_gap_status: gap.status,
+                    review_pack: gap.review_pack || {}
+                });
+            }
             if (!['queued', 'running'].includes(gap.status)) {
                 clearInterval(gapPollers.get(gapId));
                 gapPollers.delete(gapId);
@@ -518,10 +778,12 @@ document.getElementById('includeComments').addEventListener('change', renderSql)
 function resetCurrentSql() {
     currentSqlId = null;
     currentSql = null;
+    currentResponse = null;
+    pendingClientLogStep = null;
     const meta = document.getElementById('currentSqlMeta');
     meta.dataset.empty = 'true';
     meta.innerText = t('noSql');
-    document.getElementById('matchList').innerHTML = '';
+    renderAgentLog([]);
     const detail = document.getElementById('detailLink');
     detail.href = '#';
     detail.classList.add('disabled-link');
@@ -532,8 +794,8 @@ function resetCurrentSql() {
 window.onAnySqlLanguageChange = () => {
     const meta = document.getElementById('currentSqlMeta');
     if (meta && meta.dataset.empty === 'true') meta.innerText = t('noSql');
-    const matchList = document.getElementById('matchList');
-    if (matchList && !matchList.children.length) renderMatches([]);
+    const agentLog = document.getElementById('agentLog');
+    if (agentLog && !agentLog.children.length) renderAgentLog([]);
 };
 </script>
 {% endblock %}

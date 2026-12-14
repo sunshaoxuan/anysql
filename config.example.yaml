@@ -5,7 +5,7 @@
 
 llm:
   base_url: "http://ccnode.briconbric.com:22545"
-  chat_model: "qwen3:14b"
+  chat_model: "hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ3_S"
   embed_model: "qwen3-embedding:8b"
   timeout: 120
   max_retries: 3

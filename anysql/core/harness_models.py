@@ -76,3 +76,6 @@ class HarnessResult(BaseModel):
     source: str = ""
     knowledge_gap_id: str | None = None
     review_pack: dict = Field(default_factory=dict)
+    knowledge_gap_status: str = ""
+    knowledge_gap_progress: dict = Field(default_factory=dict)
+    knowledge_gap_reused: bool = False
